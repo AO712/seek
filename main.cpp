@@ -135,6 +135,41 @@ static wchar_t g_profile[PM]; static int g_profLen;
 static Vec<wchar_t*> g_hist;
 static wchar_t g_pinFile[PM];
 
+// Lightweight independent navigation tabs. The search/index engine remains shared.
+static void afterNav();
+static void loadFolder();
+static void invalidate();
+enum { MAX_TABS = 12 };
+struct TabState { wchar_t dir[PM]; wchar_t query[512]; wchar_t title[96]; };
+static TabState g_tabs[MAX_TABS]; static int g_tabCount = 1, g_activeTab = 0;
+static void tabCapture() {
+    TabState& t = g_tabs[g_activeTab]; wcscpy(t.dir, g_dir); wcscpy(t.query, g_query);
+    if (g_dir[0]) { const wchar_t* n = wcsrchr(g_dir, L'\\'); n = n && n[1] ? n + 1 : g_dir; wcsncpy(t.title, n, 95); t.title[95] = 0; }
+    else if (g_query[0]) { wcsncpy(t.title, g_query, 95); t.title[95] = 0; }
+    else wcscpy(t.title, L"Home");
+}
+static void tabActivate(int idx) {
+    if (idx < 0 || idx >= g_tabCount || idx == g_activeTab) return;
+    tabCapture(); g_activeTab = idx; wcscpy(g_dir, g_tabs[idx].dir); wcscpy(g_query, g_tabs[idx].query);
+    if (g_dir[0]) loadFolder(); else g_folder.clear();
+    g_nmarks = 0; g_marks.n = 0; SetWindowTextW(g_edit, g_query);
+    g_v[FOLDER].sel = g_v[SEARCH].sel = -1; g_v[FOLDER].scroll = g_v[SEARCH].scroll = 0;
+    afterNav(); invalidate();
+}
+static void tabNew() {
+    if (g_tabCount >= MAX_TABS) { MessageBeep(MB_ICONWARNING); return; }
+    tabCapture(); int n = g_tabCount++; memset(&g_tabs[n], 0, sizeof(TabState)); wcscpy(g_tabs[n].title, L"Home");
+    g_activeTab = n; g_dir[0] = g_query[0] = 0; g_folder.clear(); g_nmarks = 0; g_marks.n = 0;
+    SetWindowTextW(g_edit, L""); afterNav(); invalidate(); SetFocus(g_edit);
+}
+static void tabClose() {
+    if (g_tabCount <= 1) { g_dir[0] = g_query[0] = 0; g_folder.clear(); SetWindowTextW(g_edit, L""); afterNav(); return; }
+    for (int i = g_activeTab; i + 1 < g_tabCount; ++i) g_tabs[i] = g_tabs[i + 1];
+    --g_tabCount; if (g_activeTab >= g_tabCount) g_activeTab = g_tabCount - 1;
+    g_dir[0] = g_query[0] = 0; wcscpy(g_dir, g_tabs[g_activeTab].dir); wcscpy(g_query, g_tabs[g_activeTab].query);
+    if (g_dir[0]) loadFolder(); else g_folder.clear(); SetWindowTextW(g_edit, g_query); g_nmarks = 0; g_marks.n = 0; afterNav(); invalidate();
+}
+
 static int mode() { return g_query[0] ? SEARCH : (g_dir[0] ? FOLDER : HOME); }
 static View& V() { return g_v[mode()]; }
 
@@ -1504,6 +1539,48 @@ static void drawRowBg(const Lay& L, float y, float h, bool sel, bool hov) {
     else if (hov) fillRR(L.cx, y, L.cw, h, 9, C(T.hoverC, T.hoverA));
 }
 
+// Native shell file-type icons. Cache by extension/type so drawing never performs shell lookups.
+struct NativeIcon { wchar_t key[32]; HICON icon; };
+static NativeIcon g_iconCache[256]; static int g_iconCount = 0;
+static HICON nativeIcon(const wchar_t* name, bool dir) {
+    wchar_t key[32] = L"";
+    if (dir) wcscpy(key, L"<folder>");
+    else {
+        const wchar_t* dot = wcsrchr(name, L'.');
+        if (dot && dot[1]) { wcsncpy(key, dot, 30); key[30] = 0; CharLowerBuffW(key, (DWORD)wcslen(key)); }
+        else wcscpy(key, L"<file>");
+    }
+    for (int i = 0; i < g_iconCount; ++i) if (!lstrcmpW(g_iconCache[i].key, key)) return g_iconCache[i].icon;
+    SHFILEINFOW fi = {}; DWORD attr = dir ? FILE_ATTRIBUTE_DIRECTORY : FILE_ATTRIBUTE_NORMAL;
+    wchar_t sample[40] = L"file";
+    if (!dir && key[0] != L'<') wcscat(sample, key);
+    SHGetFileInfoW(dir ? L"folder" : sample, attr, &fi, sizeof(fi), SHGFI_ICON | SHGFI_SMALLICON | SHGFI_USEFILEATTRIBUTES);
+    if (!fi.hIcon) return 0;
+    if (g_iconCount < 256) { NativeIcon& c = g_iconCache[g_iconCount++]; wcscpy(c.key, key); c.icon = fi.hIcon; }
+    else DestroyIcon(fi.hIcon);
+    return fi.hIcon;
+}
+static void drawNativeIcon(HDC dc, const wchar_t* name, bool dir, int x, int y, int size) {
+    HICON ico = nativeIcon(name, dir); if (ico) DrawIconEx(dc, x, y, ico, size, size, 0, NULL, DI_NORMAL);
+}
+static void drawVisibleNativeIcons(const Lay& L, int md) {
+    HDC dc = GetDC(g_hwnd); if (!dc) return;
+    float S = g_dpi / 96.f;
+    if (md == HOME) {
+        for (int i = 0; i < L.pinShown; ++i) { int c = i % L.cols, r = i / L.cols; int x = (int)((L.cx + c * (L.tileW + L.gap) + 12) * S); int y = (int)((L.tileY + r * (L.tileH + L.gap) + (L.tileH - 20) * .5f) * S); drawNativeIcon(dc, g_pins.N(i), g_pins.it.p[i].dir != 0, x, y, (int)(20*S)); }
+        for (int j = 0; j < L.recShown; ++j) { int y = (int)((L.recY + j * L.recRowH + (L.recRowH - 18) * .5f) * S); drawNativeIcon(dc, g_recents.N(j), g_recents.it.p[j].dir != 0, (int)((L.cx + 14)*S), y, (int)(18*S)); }
+    } else {
+        View& v = g_v[md]; int n = itemCount(L), first = (int)(v.scroll / L.rowH); if (first < 0) first = 0;
+        List& ls = md == SEARCH ? g_results : g_folder;
+        for (int i = first; i < n; ++i) {
+            float y = L.top + i * L.rowH - v.scroll; if (y > L.bot) break; if (y + L.rowH < L.top) continue;
+            const Item& it = ls.it.p[i]; int x = md == SEARCH ? (int)((L.cx + 15)*S) : (int)((L.cx + 14)*S);
+            int iy = (int)((y + (L.rowH - 18)*.5f)*S); drawNativeIcon(dc, ls.N(i), it.dir != 0, x, iy, (int)(18*S));
+        }
+    }
+    ReleaseDC(g_hwnd, dc);
+}
+
 static void paint() {
     if (!ensureTarget()) return;
     g_rt->BeginDraw(); g_rt->Clear(&(const D2D1_COLOR_F&)C(T.bg));
@@ -1520,6 +1597,19 @@ static void paint() {
     float ma = g_t * 1.6f - 0.4f; if (ma > 1.f) ma = 1.f;
     if (ma > 0.01f && L.cx >= 52 && logoLoad(g_mark, T.dark ? 13 : 12, (UINT)(26.f * S + 0.5f)))   // small mark beside the field: click = home
         drawLogo(g_mark, L.cx - 22 - g_mark.pw / S, L.py + (L.ph - g_mark.ph / S) / 2, ma);
+
+    // Tab strip (independent navigation contexts; shared index and search worker).
+    float tabX = 16.f, tabY = 8.f, tabW = 150.f, tabH = 28.f;
+    for (int ti = 0; ti < g_tabCount; ++ti) {
+        tabCapture(); // keep the active label current
+        float xx = tabX + ti * (tabW + 5.f); bool active = ti == g_activeTab;
+        fillRR(xx, tabY, tabW, tabH, 7.f, active ? C(T.surface) : C(T.surface, 0.55f));
+        if (active) strokeRR(xx, tabY, tabW, tabH, 7.f, C(T.border, T.borderA), 1.f);
+        const wchar_t* label = active ? g_tabs[ti].title : g_tabs[ti].title;
+        TX(label, (int)wcslen(label), xx + 10, tabY, tabW - 38, tabH, fSmall, active ? cText : cText2);
+        if (g_tabCount > 1) TX(L"\u00D7", 1, xx + tabW - 26, tabY, 20, tabH, fBody, cText2);
+    }
+    TX(L"+", 1, tabX + g_tabCount * (tabW + 5.f), tabY, 26, tabH, fBody, cText2);
 
     // search pill
     if (!T.dark) for (int i = 3; i >= 1; --i) fillRR(L.cx - i * 2, L.py - i * 2 + i + 2, L.cw + i * 4, L.ph + i * 4, L.ph / 2 + i * 2, C(0x000000, 0.018f));
@@ -1547,7 +1637,6 @@ static void paint() {
             fillRR(x, y, L.tileW, L.tileH, 12, sel ? C(T.accent) : C(T.surface));
             if (!sel) strokeRR(x, y, L.tileW, L.tileH, 12, C(T.border, T.borderA), 1.f);
             if (!sel && hov) fillRR(x, y, L.tileW, L.tileH, 12, C(T.hoverC, T.hoverA));
-            TX(g_pins.it.p[i].dir ? L"\uE8B7" : L"\uE8A5", 1, x + 10, y, 30, L.tileH, fGlyph, sel ? cOn : (g_pins.it.p[i].dir ? C(T.accent) : cText2));
             TX(g_pins.N(i), g_pins.NL(i), x + 46, y, L.tileW - 56, L.tileH, fBody, sel ? cOn : cText);
         }
         if (L.recShown) TX(L"Recent", 6, L.cx + 4, L.recLblY, 200, 20, fLabel, cText2);
@@ -1555,7 +1644,6 @@ static void paint() {
             float y = L.recY + j * L.recRowH; int idx = L.pinShown + j; bool sel = v.sel == idx;
             drawRowBg(L, y, L.recRowH - 2, sel, g_hover == idx);
             const Item& it = g_recents.it.p[j];
-            TX(it.dir ? L"\uE8B7" : L"\uE8A5", 1, L.cx + 10, y, 30, L.recRowH - 2, fGlyphS, sel ? cOn : (it.dir ? C(T.accent) : cText2));
             float nw = (L.cw - 80) * 0.5f;
             TX(g_recents.N(j), g_recents.NL(j), L.cx + 46, y, nw, L.recRowH - 2, fBody, sel ? cOn : cText);
             int pl = it.nameStart > 3 ? it.nameStart - 1 : it.nameStart;
@@ -1602,7 +1690,6 @@ static void paint() {
             List& Ls = md == SEARCH ? g_results : g_folder; const Item& it = Ls.it.p[i];
             if (md == SEARCH) {
                 drawRowBg(L, y, L.rowH - 2, sel, hov);
-                TX(it.dir ? L"\uE8B7" : L"\uE8A5", 1, L.cx + 12, y, 30, L.rowH - 2, fGlyph, sel ? cOn : (it.dir ? C(T.accent) : cText2));
                 int hs = it.hl ? it.hs : -1; float mw = L.cw > 520 ? 112.f : 0.f;
                 TX(Ls.N(i), Ls.NL(i), L.cx + 52, y + 5, L.cw - 68 - mw, 21, fBody, sel ? cOn : cText, hs, it.hl);
                 int pl = it.nameStart > 3 ? it.nameStart - 1 : it.nameStart;
@@ -1616,7 +1703,6 @@ static void paint() {
                 float nl, nr, dlx, dr, sl, sr; colGeom(L, nl, nr, dlx, dr, sl, sr);
                 drawRowBg(L, y, L.rowH - 2, sel, hov);
                 bool marked = g_nmarks && sel; (void)marked;
-                TX(it.dir ? L"\uE8B7" : L"\uE8A5", 1, L.cx + 10, y, 28, L.rowH - 2, fGlyphS, sel ? cOn : (it.dir ? C(T.accent) : cText2));
                 if (g_renaming && g_renIdx == i) {
                     fillRR(nl - 6, y + 1, nr - nl + 6, L.rowH - 4, 6, C(T.surface)); strokeRR(nl - 6, y + 1, nr - nl + 6, L.rowH - 4, 6, C(T.accent), 2.f);
                 } else TX(Ls.N(i), Ls.NL(i), nl, y, nr - nl, L.rowH - 2, fBody, sel ? cOn : cText);
@@ -1664,6 +1750,7 @@ static void paint() {
     }
     HRESULT hr = g_rt->EndDraw();
     if (hr == D2DERR_RECREATE_TARGET) discardTarget();
+    else drawVisibleNativeIcons(L, md);
 }
 
 // ───────────────────────────── edit control plumbing ─────────────────────────────
@@ -1708,7 +1795,7 @@ static void histPush(const wchar_t* p) { if (g_hist.n >= 32) { free(g_hist.p[0])
 
 static void afterNav() {
     g_tTarget = (g_dir[0] || g_query[0]) ? 1.f : 0.f; startAnim();
-    updateTitle(); setWatchDir(); g_hover = -1; invalidate();
+    updateTitle(); tabCapture(); setWatchDir(); g_hover = -1; invalidate();
 }
 static void navigate(const wchar_t* path, bool push = true) {
     wchar_t np[PM]; normalizePath(path, np);
@@ -2038,6 +2125,9 @@ static void tabComplete() {
 static bool onEditKey(UINT vk) {
     bool ctrl = GetKeyState(VK_CONTROL) < 0, shift = GetKeyState(VK_SHIFT) < 0, alt = GetKeyState(VK_MENU) < 0;
     int m = mode(); bool empty = !g_query[0];
+    if (ctrl && vk == 'T') { tabNew(); return true; }
+    if (ctrl && vk == 'W') { tabClose(); return true; }
+    if (ctrl && vk == VK_TAB) { tabActivate((g_activeTab + (shift ? g_tabCount - 1 : 1)) % g_tabCount); return true; }
     switch (vk) {
     case VK_UP: if (alt) { goUp(); return true; } moveSel(0, shift); return true;
     case VK_DOWN: moveSel(1, shift); return true;
@@ -2121,6 +2211,31 @@ static bool hitFolderChrome(float x, float y, const Lay& L) {   // breadcrumb + 
     return false;
 }
 
+// Accept files/folders dropped from Explorer (or another shell source) into the open folder.
+static void handleFileDrop(HDROP drop) {
+    UINT count = DragQueryFileW(drop, 0xFFFFFFFF, NULL, 0);
+    if (!count) { DragFinish(drop); return; }
+    if (mode() != FOLDER || !g_dir[0]) {
+        MessageBeep(MB_ICONWARNING); DragFinish(drop); return;
+    }
+    Vec<wchar_t> from; wchar_t path[PM];
+    for (UINT i = 0; i < count; ++i) {
+        UINT len = DragQueryFileW(drop, i, path, PM);
+        if (!len || len >= PM) continue;
+        from.append(path, len + 1);
+    }
+    wchar_t z = 0; from.push(z);
+    DragFinish(drop);
+    if (!from.n || from.n <= 1) { from.free_(); return; }
+    wchar_t to[PM + 2] = {}; size_t dl = wcslen(g_dir);
+    if (dl + 2 >= PM) { from.free_(); return; }
+    memcpy(to, g_dir, (dl + 1) * sizeof(wchar_t)); to[dl + 1] = 0;
+    SHFILEOPSTRUCTW op = {}; op.hwnd = g_hwnd; op.wFunc = (GetKeyState(VK_SHIFT) & 0x8000) ? FO_MOVE : FO_COPY;
+    op.pFrom = from.p; op.pTo = to; op.fFlags = FOF_ALLOWUNDO | FOF_RENAMEONCOLLISION;
+    int result = SHFileOperationW(&op); from.free_();
+    if (!result && !op.fAnyOperationsAborted) refreshFolder(NULL);
+}
+
 // ───────────────────────────── window procedure ─────────────────────────────
 static LRESULT CALLBACK WndProc(HWND h, UINT m, WPARAM w, LPARAM l) {
     switch (m) {
@@ -2132,7 +2247,7 @@ static LRESULT CALLBACK WndProc(HWND h, UINT m, WPARAM w, LPARAM l) {
         SendMessageW(g_edit, EM_SETCUEBANNER, TRUE, (LPARAM)L"Search files and folders");
         g_oldEdit = (WNDPROC)SetWindowLongPtrW(g_edit, GWLP_WNDPROC, (LONG_PTR)editProc);
         g_oldRen = (WNDPROC)SetWindowLongPtrW(g_ren, GWLP_WNDPROC, (LONG_PTR)renProc);
-        makeEditFonts(); applyTheme(); layoutEdit(); setWindowIcons(h); SetFocus(g_edit);
+        makeEditFonts(); applyTheme(); layoutEdit(); setWindowIcons(h); DragAcceptFiles(h, TRUE); SetFocus(g_edit);
         return 0;
     }
     case WM_SIZE: if (g_rt) { D2D1_SIZE_U s = {(UINT32)LOWORD(l), (UINT32)HIWORD(l)}; if (s.width && s.height) g_rt->Resize(&s); }
@@ -2140,6 +2255,7 @@ static LRESULT CALLBACK WndProc(HWND h, UINT m, WPARAM w, LPARAM l) {
     case WM_GETMINMAXINFO: { MINMAXINFO* mi = (MINMAXINFO*)l; float S = g_dpi / 96.f; mi->ptMinTrackSize.x = (LONG)(520 * S); mi->ptMinTrackSize.y = (LONG)(420 * S); return 0; }
     case WM_ERASEBKGND: return 1;
     case WM_PAINT: { PAINTSTRUCT ps; BeginPaint(h, &ps); paint(); EndPaint(h, &ps); return 0; }
+    case WM_DROPFILES: handleFileDrop((HDROP)w); return 0;
     case WM_DPICHANGED: {
         g_dpi = HIWORD(w); RECT* r = (RECT*)l; SetWindowPos(h, NULL, r->left, r->top, r->right - r->left, r->bottom - r->top, SWP_NOZORDER | SWP_NOACTIVATE);
         if (g_rt) g_rt->SetDpi((float)g_dpi, (float)g_dpi); makeEditFonts(); layoutEdit(); setWindowIcons(h); invalidate(); return 0;
@@ -2181,6 +2297,16 @@ static LRESULT CALLBACK WndProc(HWND h, UINT m, WPARAM w, LPARAM l) {
     case WM_LBUTTONDOWN: case WM_LBUTTONDBLCLK: {
         float S = g_dpi / 96.f; float x = GET_X_LPARAM(l) / S, y = GET_Y_LPARAM(l) / S; Lay L = lay(); int md = mode();
         if (g_renaming) endRename(true);
+        // Tab strip hit testing.
+        if (y >= 8.f && y <= 36.f && x >= 16.f) {
+            int ti = (int)((x - 16.f) / 155.f);
+            if (ti >= 0 && ti < g_tabCount && x < 16.f + ti * 155.f + 150.f) {
+                if (x >= 16.f + ti * 155.f + 124.f && g_tabCount > 1) { tabActivate(ti); tabClose(); }
+                else tabActivate(ti);
+                return 0;
+            }
+            if (ti == g_tabCount) { tabNew(); return 0; }
+        }
         SetFocus(g_edit);
         if (m == WM_LBUTTONDOWN) {
             float dx = x - (L.cx + L.cw - 32), dy = y - (L.py + L.ph / 2);
@@ -2217,7 +2343,7 @@ static LRESULT CALLBACK WndProc(HWND h, UINT m, WPARAM w, LPARAM l) {
     case WM_ACTIVATE: if (LOWORD(w) != WA_INACTIVE) { if (!g_renaming) SetFocus(g_edit); if (mode() == FOLDER && !g_renaming) refreshFolder(NULL); } return 0;
     case WM_SETFOCUS: if (!g_renaming) SetFocus(g_edit); return 0;
     case WM_CLOSE: ShowWindow(h, SW_HIDE); saveCache(); DestroyWindow(h); return 0;   // persist the index, then leave
-    case WM_DESTROY: PostQuitMessage(0); return 0;
+    case WM_DESTROY: for (int i = 0; i < g_iconCount; ++i) if (g_iconCache[i].icon) DestroyIcon(g_iconCache[i].icon); g_iconCount = 0; PostQuitMessage(0); return 0;
     }
     return DefWindowProcW(h, m, w, l);
 }
@@ -2246,7 +2372,7 @@ int WINAPI wWinMain(HINSTANCE hi, HINSTANCE, LPWSTR, int nShow) {
     g_ovAdd.reserve(64); g_ovDel.reserve(64); g_pool.reserve(8u << 20); g_ent.reserve(1u << 19);
     DWORD pl = GetEnvironmentVariableW(L"USERPROFILE", g_profile, PM); g_profLen = (pl > 0 && pl < PM) ? (int)pl : 0;
     while (g_profLen > 3 && g_profile[g_profLen - 1] == L'\\') g_profile[--g_profLen] = 0;
-    loadPins();
+    loadPins(); wcscpy(g_tabs[0].title, L"Home");
     if (FAILED(D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, IID_ID2D1Factory, NULL, (void**)&g_d2d))) return 1;
     if (FAILED(DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED, __uuidof(IDWriteFactory), (IUnknown**)&g_dw))) return 1;
     initText();

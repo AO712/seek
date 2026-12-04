@@ -27,3 +27,13 @@ Ctrl+C/X/V files · Ctrl+Shift+N new folder · Ctrl+P pin · Ctrl+H hidden files
 ## Tests
 `tests\selftest.inc` is a fake NTFS volume + change journal that drives the real admin-mode code
 (compile with `-DSEEK_SELFTEST`, run under Wine). Scenarios: normal, `SEEK_FT_MODE=break`, `SEEK_FT_MODE=journalfail`.
+
+## Phase 1 progress (navigation tabs)
+This build adds up to 12 independent navigation tabs. Each tab retains its folder or search query while switching. Use **Ctrl+T** for a new Home tab, **Ctrl+W** to close the active tab, and **Ctrl+Tab / Ctrl+Shift+Tab** to cycle tabs. Tabs can also be selected from the strip at the top of the window; the **+** opens a new tab.
+
+## Native shell icons and drag-and-drop
+The file list, search results, pinned locations, and recent items now use Windows shell icons selected by file extension/type. Icons are fetched through `SHGetFileInfoW` with `SHGFI_USEFILEATTRIBUTES` and cached, avoiding per-row shell lookups during normal repaint.
+
+When browsing a folder, files and folders can be dropped from Windows Explorer onto Seek. The default operation is **copy**; hold **Shift** while dropping to **move**. Existing destination-name collisions are resolved with the shell's rename-on-collision behavior. Drops are accepted only while a folder is open; navigate to the destination folder before dropping.
+
+The current drag-and-drop implementation covers drops into Seek. Dragging items out of Seek as a shell drag source is not implemented in this increment.
